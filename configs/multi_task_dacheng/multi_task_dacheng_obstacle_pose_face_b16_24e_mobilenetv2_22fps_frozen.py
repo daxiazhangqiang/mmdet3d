@@ -14,7 +14,7 @@ use_syncbn_backbone=True
 head_norm_cfg=dict(type='SyncBN', requires_grad=True) if use_syncbn_head else dict(type='BN', requires_grad=True)
 backbone_norm_cfg=dict(type='SyncBN', requires_grad=True) if use_syncbn_backbone else dict(type='BN', requires_grad=True)
 frozen_backbone_fpn=True
-load_from_cfg = 'work_dirs/multi_task_dacheng_obstacle_pose_face_b16_96e_4gpu/epoch_96.pth' if frozen_backbone_fpn else None
+load_from_cfg = 'work_dirs/multi_task_dacheng_obstacle_pose_face_b16_24e_mobilenetv2_22fps/epoch_48.pth' if frozen_backbone_fpn else None
 # runtime  dont change here
 backend_args = None
 default_scope = 'mmdet'

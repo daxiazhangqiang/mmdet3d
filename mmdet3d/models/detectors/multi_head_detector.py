@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from typing import List, Tuple, Union
 
+import torch
 from torch import Tensor
 from torch import nn
 # registry to mmengine 
@@ -203,3 +204,65 @@ class MultiHeadDetector(BaseDetector):
         if self.with_neck:
             x = self.neck(x)
         return x
+
+
+def _flatten_tensors(outputs):
+    """Recursively flatten nested tuples/lists to extract all Tensors.
+
+    Supports arbitrary nesting like:
+        - Tensor
+        - Tuple[Tensor, ...]
+        - List[Tensor, ...]
+        - Tuple[List[Tensor], Tensor, ...]
+    """
+    if isinstance(outputs, Tensor):
+        return [outputs]
+    elif isinstance(outputs, (list, tuple)):
+        result = []
+        for item in outputs:
+            result.extend(_flatten_tensors(item))
+        return result
+    else:
+        return []
+
+
+@MODELS.register_module()
+class MultiHeadDetectorBN(MultiHeadDetector):
+    def loss(self, batch_inputs: Tensor,
+             batch_data_samples: SampleList) -> Union[dict, list]:
+        """Calculate losses from a batch of inputs and data samples.
+
+        Unlike the parent class, inactive heads still run their forward pass
+        (head(x)) so that BN running_mean / running_var are updated with all
+        data distributions.  The output tensors of inactive heads are summed
+        and multiplied by zero, producing a single zero dummy loss that keeps
+        DDP happy without find_unused_parameters=True.
+
+        Args:
+            batch_inputs (Tensor): Input images of shape (N, C, H, W).
+            batch_data_samples (list[:obj:`DetDataSample`]): The batch
+                data samples.
+
+        Returns:
+            dict: A dictionary of loss components.
+        """
+        x = self.extract_feat(batch_inputs)
+        head_idx_list = self.dataset_head_map[batch_data_samples[0].dataset_flag]
+        losses = dict()
+        unused_dummy = 0.0
+        for i, head in enumerate(self.bbox_heads):
+            if i in head_idx_list:
+                s_head_loss = head.loss(x, batch_data_samples)
+                for k, v in s_head_loss.items():
+                    losses[k + f'_head_{i}'] = v * self.head_loss_weight[i]
+            else:
+                # Run forward on inactive head to update BN running stats.
+                # head(x) returns nested tuples/lists of Tensors; we flatten
+                # them all and sum into a single scalar, which is later
+                # multiplied by zero so gradients do not flow back.
+                head_outputs = head(x)
+                for t in _flatten_tensors(head_outputs):
+                    unused_dummy = unused_dummy + t.sum()
+        # Single zero dummy loss to satisfy DDP
+        losses['loss_unused'] = unused_dummy * 0.0
+        return losses
