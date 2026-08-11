@@ -1,13 +1,14 @@
 import argparse
 import glob
 import os
+import time
 from typing import List, Tuple
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 
-DEFAULT_ONNX='work_dirs/multi_task_dacheng_obstacle_pose_face_b16_24e_yolox_3fpn_bbox2.5/epoch_24_e2e.onnx'
+DEFAULT_ONNX='work_dirs/multi_task_dacheng_obstacle_pose_face_b16_48e_mobilenetv2_backbone_gradientsum_frozen/epoch_24_e2e.onnx'
 # COCO 17-keypoint skeleton connections
 COCO_SKELETON = [
     (15, 13), (13, 11), (16, 14), (14, 12), (11, 12),
@@ -15,6 +16,13 @@ COCO_SKELETON = [
     (7, 9), (8, 10), (1, 2), (0, 1), (0, 2),
     (1, 3), (2, 4), (3, 5), (4, 6),
 ]
+
+# provider mapping for different device backends
+DEVICE_PROVIDER_MAP = {
+    'cpu': ['CPUExecutionProvider'],
+    'cuda': ['CUDAExecutionProvider', 'CPUExecutionProvider'],
+    'tensorrt': ['TensorrtExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider'],
+}
 
 # WIDER Face 5-point colors (BGR format for cv2)
 FACE_KPT_COLORS_BGR = [
@@ -153,6 +161,7 @@ def _decode_obstacle_outputs(
     img_meta: dict,
     strides: Tuple[int, ...] = (8, 16, 32),
     score_thr: float = 0.3,
+    nms_thr: float = 0.5,
 ):
     """Decode YOLOX obstacle outputs following predict_by_feat logic.
 
@@ -166,6 +175,7 @@ def _decode_obstacle_outputs(
         img_meta: dict with 'scale_factor' (w_scale, h_scale) and 'img_shape'.
         strides: strides per FPN level.
         score_thr: score threshold.
+        nms_thr: NMS IoU threshold.
 
     Returns:
         list of dicts with 'bbox' [x1,y1,x2,y2] and 'score'.
@@ -243,9 +253,9 @@ def _decode_obstacle_outputs(
             if len(rest) == 0:
                 break
             ious = np.array([_box_iou(bboxes[best], bboxes[j]) for j in rest])
-            suppressed = rest[ious > 0.5]
+            suppressed = rest[ious > nms_thr]
             keep_mask[suppressed] = False
-            order = rest[ious <= 0.5]
+            order = rest[ious <= nms_thr]
 
     return results
 
@@ -308,7 +318,7 @@ def _decode_pose_outputs(
     img_meta: dict,
     strides: Tuple[int, ...] = (8, 16, 32),
     score_thr: float = 0.3,
-    nms_thr: float = 0.65,
+    nms_thr: float = 0.5,
 ):
     """Decode YOLOXPose outputs following YOLOXPoseHead.predict logic.
 
@@ -424,7 +434,7 @@ def _decode_face_outputs(
     img_meta: dict,
     strides: Tuple[int, ...] = (8, 16, 32),
     score_thr: float = 0.3,
-    nms_thr: float = 0.65,
+    nms_thr: float = 0.5,
 ):
     """Face decode is identical to pose decode."""
     return _decode_pose_outputs(raw_outputs, img_meta, strides=strides,
@@ -554,8 +564,13 @@ def run_onnx_postprocess(
     mean: Tuple[float, float, float] = (123.675, 116.28, 103.53),
     std: Tuple[float, float, float] = (58.395, 57.12, 57.375),
     to_rgb: bool = True,
+    device: str = 'cpu',
 ):
-    session = ort.InferenceSession(onnx_path, providers=['CPUExecutionProvider'])
+    providers = DEVICE_PROVIDER_MAP.get(device, DEVICE_PROVIDER_MAP['cpu'])
+    print(f'[INFO] Using device={device}, requested providers={providers}')
+    session = ort.InferenceSession(onnx_path, providers=providers)
+    actual_providers = session.get_providers()
+    print(f'[INFO] Actual providers: {actual_providers}')
     input_name = session.get_inputs()[0].name
 
     exts = ('*.jpg', '*.jpeg', '*.png', '*.bmp', '*.tiff')
@@ -574,7 +589,11 @@ def run_onnx_postprocess(
 
     for img_path in img_paths:
         input_data, img_meta = _preprocess_image(img_path, input_size=(640, 640), mean=mean, std=std, to_rgb=to_rgb)
+        t_start = time.perf_counter()
         outputs = session.run(None, {input_name: input_data})
+        t_end = time.perf_counter()
+        elapsed_ms = (t_end - t_start) * 1000.0
+        print(f'[TIMING] {os.path.basename(img_path)}: inference {elapsed_ms:.2f} ms')
         flat_outputs = _flatten_outputs(outputs)
 
         obt_results = _decode_obstacle_outputs(flat_outputs[:9], img_meta)
@@ -621,11 +640,13 @@ def main():
                         help='Convert BGR to RGB (default: on)')
     parser.add_argument('--no-to-rgb', action='store_false', dest='to_rgb',
                         help='Skip BGR to RGB conversion')
+    parser.add_argument('--device', default='cuda', choices=['cpu', 'cuda', 'tensorrt'],
+                        help='ONNX Runtime execution provider (default: cpu)')
     args = parser.parse_args()
 
     results = run_onnx_postprocess(args.onnx, args.img_dir, args.out,
                                    mean=tuple(args.mean), std=tuple(args.std),
-                                   to_rgb=args.to_rgb)
+                                   to_rgb=args.to_rgb, device=args.device)
     print(f'[INFO] Total images processed: {len(results)}')
 
 
