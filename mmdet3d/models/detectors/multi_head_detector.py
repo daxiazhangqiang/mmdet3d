@@ -10,6 +10,7 @@ from mmdet.utils import ConfigType, OptConfigType, OptMultiConfig
 from mmdet.models import BaseDetector
 from mmdet.registry import MODELS
 from mmengine.logging import print_log
+from mmengine.structures import InstanceData
 
 
 @MODELS.register_module()
@@ -156,6 +157,11 @@ class MultiHeadDetector(BaseDetector):
             raise RuntimeError("not implemented")
         results_list = self.bbox_heads[head_idx].predict(
             x, batch_data_samples, rescale=rescale)
+        # seg/bevocc 类 head 的 predict 直接把预测写进 data_samples 并原样返回；
+        # 检测类 head 返回 list[InstanceData]，需要 add_pred_to_datasample 回写。
+        if (isinstance(results_list, (list, tuple)) and len(results_list) > 0
+                and not isinstance(results_list[0], InstanceData)):
+            return results_list
         batch_data_samples = self.add_pred_to_datasample(
             batch_data_samples, results_list)
         return batch_data_samples

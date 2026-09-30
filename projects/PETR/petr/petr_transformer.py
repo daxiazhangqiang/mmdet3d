@@ -356,6 +356,9 @@ class PETRMultiheadAttention(BaseModule):
         self.embed_dims = embed_dims
         self.num_heads = num_heads
         self.batch_first = batch_first
+        # True：forward 走 SDPA 融合核（快）；False：经典 MatMul/Softmax 路径
+        # （供 ONNX 导出，避免 scaled_dot_product_attention 算子）
+        self.use_sdpa = True
 
         self.attn = nn.MultiheadAttention(embed_dims, num_heads, attn_drop,
                                           **kwargs)
@@ -444,12 +447,26 @@ class PETRMultiheadAttention(BaseModule):
             key = key.transpose(0, 1)
             value = value.transpose(0, 1)
 
-        out = self.attn(
-            query=query,
-            key=key,
-            value=value,
-            attn_mask=attn_mask,
-            key_padding_mask=key_padding_mask)[0]
+        # need_weights=False：启用 torch>=2.0 的 SDPA 融合核（FlashAttention /
+        # memory-efficient），不物化整张注意力权重矩阵，省显存且更快。
+        # 这里只用 out、丢弃权重，数值结果不变。
+        # self.use_sdpa=False 时走经典路径（导出标准 MatMul/Softmax 算子），
+        # 供 ONNX 导出（opset<=13 或 RKNN 等后端）使用。
+        if self.use_sdpa:
+            out = self.attn(
+                query=query,
+                key=key,
+                value=value,
+                attn_mask=attn_mask,
+                key_padding_mask=key_padding_mask,
+                need_weights=False)[0]
+        else:
+            out = self.attn(
+                query=query,
+                key=key,
+                value=value,
+                attn_mask=attn_mask,
+                key_padding_mask=key_padding_mask)[0]
 
         if self.batch_first:
             out = out.transpose(0, 1)

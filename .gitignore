@@ -141,3 +141,7 @@ mmdet3d/evaluation/functional/waymo_utils/compute_segmentation_metrics_main
 
 #user additions
 zhangqiang
+
+# ONNX / RKNN 部署产物
+*.onnx
+*.rknn
