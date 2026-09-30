@@ -87,27 +87,23 @@ def _draw_face_keypoints(img: np.ndarray,
                 cv2.circle(img, pt, 3, color, 1)       # hollow
 
 
-def _default_vis_fn(img: np.ndarray,
-                    data_sample,
-                    out_file: str,
-                    dataset_meatinfo = None) -> None:
-    """Default visualization function: draw bboxes, labels and keypoints.
-
-    Args:
-        img (np.ndarray): Image in HWC BGR format (uint8).
-        data_sample: A DetDataSample containing gt_instances.
-        out_file (str): Path to save the visualized image.
-    """
-    drawn = img.copy()
+def _get_meta_by_flag(data_sample, dataset_meatinfo):
+    """按 dataset_flag 取对应子数据集的 metainfo（classes/palette 等）。"""
     dataset_flag = getattr(data_sample, 'dataset_flag', None)
     if dataset_flag is not None and dataset_meatinfo is not None:
         origin_metainfo = dataset_meatinfo.get('origin_metainfo', [])
         if dataset_flag < len(origin_metainfo):
-            meta_infos = origin_metainfo[dataset_flag]
-        else:
-            meta_infos = {}
-    else:
-        meta_infos = dataset_meatinfo or {}
+            return origin_metainfo[dataset_flag]
+        return {}
+    return dataset_meatinfo or {}
+
+
+def _draw_instances(img: np.ndarray,
+                    data_sample,
+                    dataset_meatinfo=None) -> np.ndarray:
+    """画 gt_instances（bbox + 关键点），返回绘制后的图像副本。"""
+    drawn = img.copy()
+    meta_infos = _get_meta_by_flag(data_sample, dataset_meatinfo)
     class_names = meta_infos.get('classes') or meta_infos.get('CLASSES') or []
     palette = meta_infos.get('palette') or meta_infos.get('PALETTE') or []
     gt_instances = getattr(data_sample, 'gt_instances', None)
@@ -130,8 +126,9 @@ def _default_vis_fn(img: np.ndarray,
                 else:
                     label_text = f'cls_{label_id}'
                 # Use palette for color, fallback to green
+                # palette 为 RGB，OpenCV 用 BGR -> 反转通道
                 if label_id < len(palette):
-                    color = tuple(palette[label_id])
+                    color = tuple(palette[label_id])[::-1]
                 else:
                     color = (0, 255, 0)
                 # Resolve label_text: str -> use directly, dict -> use ['name']
@@ -162,7 +159,119 @@ def _default_vis_fn(img: np.ndarray,
             elif num_kpts == 5:
                 # WIDER Face 5-point landmarks
                 _draw_face_keypoints(drawn, kpts, kpts_vis)
+    return drawn
 
+
+def _default_vis_fn(img: np.ndarray,
+                    data_sample,
+                    out_file: str,
+                    dataset_meatinfo=None) -> None:
+    """默认可视化函数：画 bboxes / labels / keypoints（保持原功能）。"""
+    drawn = _draw_instances(img, data_sample, dataset_meatinfo)
+    cv2.imwrite(out_file, drawn)
+
+
+def _draw_seg_ann(img: np.ndarray,
+                  data_sample,
+                  dataset_meatinfo=None) -> np.ndarray:
+    """把 gt_seg_map（[H,W]=[96,160]，1/4 尺度）按训练 letterbox 放大到输入
+    图像尺寸并半透明叠加。pad 区(255) 显示为深色。返回绘制后的图像副本。"""
+    seg = getattr(data_sample, 'gt_seg_map', None)
+    if seg is None:
+        return img
+    if isinstance(seg, torch.Tensor):
+        seg = seg.cpu().numpy()
+    meta_infos = _get_meta_by_flag(data_sample, dataset_meatinfo)
+    palette = meta_infos.get('palette') or meta_infos.get('PALETTE') or []
+    if not palette:
+        return img
+    h, w = img.shape[:2]
+    seg_big = cv2.resize(seg.astype(np.uint8), (w, h),
+                         interpolation=cv2.INTER_NEAREST)
+    color = np.zeros((h, w, 3), dtype=np.uint8)
+    mask_ign = seg_big == 255
+    for c, col in enumerate(palette):
+        m = (seg_big == c) & (~mask_ign)
+        if m.any():
+            color[m] = col[::-1]  # palette 为 RGB，OpenCV 用 BGR -> 反转
+    color[mask_ign] = (40, 40, 40)
+    return cv2.addWeighted(img, 0.5, color, 0.5, 0)
+
+
+# BEV OCC 标注投影到图像时使用的代表高度（**世界 Z**，米）。
+# 0.0 = 地面平面：与 check_bevocc_pipeline / check_bevocc_v2 的投影一致，
+# 让标注锚定在地面（不再悬空）。
+BEV_VIS_Z = 0.0
+
+
+def _draw_bevocc_ann(img: np.ndarray,
+                     data_sample,
+                     dataset_meatinfo=None) -> np.ndarray:
+    """用相机外参把 BEV 2D OCC 标注（64x64，坐标系为 ego/voxel）投影到图像。
+
+    BEV 格 (iy, ix) 的 ego 3D 坐标 =
+        ((ix+0.5)*voxel_size, (iy+0.5)*voxel_size, z)；
+    lidar2cam=inv(cam2ego) 的 ego 系已含 -voxel_origin 平移，格中心只取网格偏移
+    （不能再加 voxel_origin，否则重复平移会整体偏上）；用 lidar2img = cam2img @
+    lidar2cam 投影到像素，在对应位置画类色圆点。
+    投影平面取地面 Z=0（z = BEV_VIS_Z - voxel_origin[2]），并画出 floor(0) 作为
+    地面锚点，避免标注看起来悬空。只跳过 unknown(255)。
+    """
+    bev = getattr(data_sample, 'bev_occ', None)
+    if bev is None:
+        return img
+    if isinstance(bev, torch.Tensor):
+        bev = bev.cpu().numpy()
+    meta = getattr(data_sample, 'metainfo', {}) or {}
+    cam2img = meta.get('cam2img')
+    lidar2cam = meta.get('lidar2cam')
+    voxel_origin = meta.get('voxel_origin')
+    voxel_size = meta.get('voxel_size')
+    if (cam2img is None or lidar2cam is None or voxel_origin is None
+            or voxel_size is None):
+        return img
+    cam2img = np.asarray(cam2img[0], dtype=np.float64)      # (3,3)
+    lidar2cam = np.asarray(lidar2cam[0], dtype=np.float64)  # (4,4)
+    voxel_origin = np.asarray(voxel_origin, dtype=np.float64)
+    voxel_size = float(voxel_size)
+    meta_infos = _get_meta_by_flag(data_sample, dataset_meatinfo)
+    palette = meta_infos.get('palette') or meta_infos.get('PALETTE') or []
+
+    lidar2img = cam2img @ lidar2cam[:3, :]  # (3,4) ego -> 像素
+    # ego 系格中心 = 网格偏移 g（勿加 voxel_origin）；世界 Z -> ego Z
+    z = BEV_VIS_Z - voxel_origin[2]
+    drawn = img.copy()
+    NY, NX = bev.shape
+    for iy in range(NY):
+        for ix in range(NX):
+            c = int(bev[iy, ix])
+            if c == 255:  # unknown 跳过（floor/障碍全部画出，地面有锚点）
+                continue
+            ex = (ix + 0.5) * voxel_size
+            ey = (iy + 0.5) * voxel_size
+            p = lidar2img @ np.array([ex, ey, z, 1.0])
+            if p[2] <= 0:
+                continue
+            u, v = int(p[0] / p[2]), int(p[1] / p[2])
+            if 0 <= u < img.shape[1] and 0 <= v < img.shape[0]:
+                col = palette[c] if c < len(palette) else (0, 255, 0)
+                cv2.circle(drawn, (u, v), 2 if c == 0 else 3,
+                           tuple(int(x) for x in col)[::-1], -1)
+    return drawn
+
+
+def _multitask_vis_fn(img: np.ndarray,
+                      data_sample,
+                      out_file: str,
+                      dataset_meatinfo=None) -> None:
+    """多任务可视化：bbox/关键点 + 语义分割 + BEV OCC（向后兼容）。
+
+    与原 _default_vis_fn 的差异：额外叠加 gt_seg_map（若有）和把 bev_occ
+    通过相机外参投影到图像（若有）。无这些标注时行为与原版完全一致。
+    """
+    drawn = _draw_instances(img, data_sample, dataset_meatinfo)
+    drawn = _draw_seg_ann(drawn, data_sample, dataset_meatinfo)
+    drawn = _draw_bevocc_ann(drawn, data_sample, dataset_meatinfo)
     cv2.imwrite(out_file, drawn)
 
 
@@ -262,7 +371,8 @@ class CheckAnnBeforeIterHook(Hook):
         self.max_vis_samples = max_vis_samples
         self.interval = interval
         self.enabled = enabled
-        self.vis_fn = vis_fn if vis_fn is not None else _default_vis_fn
+        # 默认多任务可视化（bbox/关键点 + seg + bevocc），向后兼容
+        self.vis_fn = vis_fn if vis_fn is not None else _multitask_vis_fn
         self.rgb_to_bgr = rgb_to_bgr
         self.mean = mean
         self.std = std

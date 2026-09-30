@@ -4,11 +4,10 @@ from typing import Dict, List, Tuple
 import torch
 import torch.nn as nn
 from mmcv.cnn import Linear
-from mmdet.models.dense_heads import DETRHead
 from mmdet.models.layers import inverse_sigmoid
 from mmdet.models.utils import multi_apply
 from mmdet.utils import InstanceList, OptInstanceList, reduce_mean
-from mmengine.model import bias_init_with_prob
+from mmengine.model import BaseModule, bias_init_with_prob
 from mmengine.structures import InstanceData
 from torch import Tensor
 
@@ -17,7 +16,7 @@ from .util import normalize_bbox
 
 
 @MODELS.register_module()
-class DETR3DHead(DETRHead):
+class DETR3DHead(BaseModule):
     """Head of DETR3D.
 
     Args:
@@ -36,15 +35,34 @@ class DETR3DHead(DETRHead):
 
     def __init__(
             self,
-            *args,
+            num_classes,
+            in_channels,
+            embed_dims=256,
+            num_query=100,
+            num_reg_fcs=2,
+            sync_cls_avg_factor=False,
+            loss_cls=dict(
+                type='mmdet.CrossEntropyLoss',
+                bg_cls_weight=0.1,
+                use_sigmoid=False,
+                loss_weight=1.0,
+                class_weight=1.0),
+            loss_bbox=dict(type='mmdet.L1Loss', loss_weight=5.0),
+            loss_iou=dict(type='mmdet.GIoULoss', loss_weight=2.0),
+            train_cfg=None,
+            test_cfg=None,
+            init_cfg=None,
             with_box_refine=False,
             as_two_stage=False,
             transformer=None,
+            positional_encoding=None,
             bbox_coder=None,
             num_cls_fcs=2,
             code_weights=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.2, 0.2],
             code_size=10,
             **kwargs):
+        super().__init__(init_cfg=init_cfg)
+
         self.with_box_refine = with_box_refine
         self.as_two_stage = as_two_stage
         if self.as_two_stage:
@@ -55,8 +73,59 @@ class DETR3DHead(DETRHead):
         self.bbox_coder = TASK_UTILS.build(bbox_coder)
         self.pc_range = self.bbox_coder.pc_range
         self.num_cls_fcs = num_cls_fcs - 1
-        super(DETR3DHead, self).__init__(
-            *args, transformer=transformer, **kwargs)
+
+        # ------------------------------------------------------------------
+        # mmdet 3.3 已把 DETR 系列重构（transformer 归 detector 管），
+        # DETRHead.__init__ 不再接受 transformer/num_query 参数。
+        # 这里把旧版 DETRHead.__init__ 中 DETR3D 依赖的基础逻辑内联，
+        # 使 DETR3DHead 自包含、可独立构建 transformer。
+        # ------------------------------------------------------------------
+        self.bg_cls_weight = 0
+        self.sync_cls_avg_factor = sync_cls_avg_factor
+        class_weight = loss_cls.get('class_weight', None)
+        if class_weight is not None:
+            assert isinstance(class_weight, float), \
+                'Expected class_weight to have type float. Found ' \
+                f'{type(class_weight)}.'
+            # NOTE following the official DETR repo, bg_cls_weight means
+            # relative classification weight of the no-object class.
+            bg_cls_weight = loss_cls.get('bg_cls_weight', class_weight)
+            assert isinstance(bg_cls_weight, float), \
+                'Expected bg_cls_weight to have type float. Found ' \
+                f'{type(bg_cls_weight)}.'
+            class_weight = torch.ones(num_classes + 1) * class_weight
+            # set background class as the last indice
+            class_weight[num_classes] = bg_cls_weight
+            loss_cls.update({'class_weight': class_weight})
+            if 'bg_cls_weight' in loss_cls:
+                loss_cls.pop('bg_cls_weight')
+            self.bg_cls_weight = bg_cls_weight
+
+        if train_cfg:
+            assert 'assigner' in train_cfg, 'assigner should be provided ' \
+                                            'when train_cfg is set.'
+            assigner = train_cfg['assigner']
+            self.assigner = TASK_UTILS.build(assigner)
+            if train_cfg.get('sampler', None) is not None:
+                raise RuntimeError('DETR do not build sampler.')
+
+        self.num_classes = num_classes
+        self.in_channels = in_channels
+        self.embed_dims = embed_dims
+        self.num_query = num_query
+        self.num_reg_fcs = num_reg_fcs
+        self.train_cfg = train_cfg
+        self.test_cfg = test_cfg
+        self.loss_cls = MODELS.build(loss_cls)
+        self.loss_bbox = MODELS.build(loss_bbox)
+        self.loss_iou = MODELS.build(loss_iou)
+
+        if self.loss_cls.use_sigmoid:
+            self.cls_out_channels = num_classes
+        else:
+            self.cls_out_channels = num_classes + 1
+
+        self.transformer = MODELS.build(transformer)
         # DETR sampling=False, so use PseudoSampler, format the result
         sampler_cfg = dict(type='PseudoSampler')
         self.sampler = TASK_UTILS.build(sampler_cfg)
@@ -64,6 +133,8 @@ class DETR3DHead(DETRHead):
         self.code_weights = nn.Parameter(
             torch.tensor(self.code_weights, requires_grad=False),
             requires_grad=False)
+
+        self._init_layers()
 
     # forward_train -> loss
     def _init_layers(self):
@@ -229,7 +300,7 @@ class DETR3DHead(DETRHead):
             self,
             batch_cls_scores: List[Tensor],  # bs[num_q,num_cls]
             batch_bbox_preds: List[Tensor],  # bs[num_q,10]
-            batch_gt_instances_3d: InstanceList) -> tuple():
+            batch_gt_instances_3d: InstanceList) -> tuple:
         """"Compute regression and classification targets for a batch image for
         a single decoder layer.
 

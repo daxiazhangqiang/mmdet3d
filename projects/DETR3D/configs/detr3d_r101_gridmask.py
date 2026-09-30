@@ -64,7 +64,7 @@ model = dict(
                 num_layers=6,
                 return_intermediate=True,
                 transformerlayers=dict(
-                    type='mmdet.DetrTransformerDecoderLayer',
+                    type='BaseTransformerLayer',
                     attn_cfgs=[
                         dict(
                             type='MultiheadAttention',  # mmcv.
@@ -77,10 +77,16 @@ model = dict(
                             num_points=1,
                             embed_dims=256)
                     ],
-                    feedforward_channels=512,
-                    ffn_dropout=0.1,
+                    ffn_cfgs=dict(
+                        type='FFN',
+                        embed_dims=256,
+                        feedforward_channels=512,
+                        num_fcs=2,
+                        ffn_drop=0.1,
+                        act_cfg=dict(type='ReLU', inplace=True)),
                     operation_order=('self_attn', 'norm', 'cross_attn', 'norm',
-                                     'ffn', 'norm')))),
+                                     'ffn', 'norm'),
+                    batch_first=False))),
         bbox_coder=dict(
             type='NMSFreeCoder',
             post_center_range=[-61.2, -61.2, -10.0, 61.2, 61.2, 10.0],

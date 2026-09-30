@@ -22,6 +22,7 @@ from mmengine.model.weight_init import bias_init_with_prob
 from mmengine.structures import InstanceData
 
 from mmdet3d.registry import MODELS, TASK_UTILS
+from mmdet3d.structures.bbox_3d.utils import get_box_type
 from projects.PETR.petr.utils import normalize_bbox
 
 
@@ -324,9 +325,28 @@ class PETRHead(AnchorFreeHead):
             for m in self.cls_branches:
                 nn.init.constant_(m[-1].bias, bias_init)
 
+    @staticmethod
+    def _get_pad_shape(img_meta):
+        """兼容 0.x（list[(H,W,C)...]）与 1.x（tuple(H,W)）两种 pad_shape。"""
+        pad_shape = img_meta['pad_shape']
+        if isinstance(pad_shape, (list, tuple)):
+            first = pad_shape[0] if isinstance(pad_shape[0], (list, tuple)) else pad_shape
+            return int(first[0]), int(first[1])
+        return int(pad_shape[0]), int(pad_shape[1])
+
+    @staticmethod
+    def _get_img_shape(img_meta, cam_id):
+        """兼容 0.x（list 每相机一个 shape）与 1.x（tuple 统一 shape）。"""
+        img_shape = img_meta['img_shape']
+        if isinstance(img_shape, list) and len(img_shape) > 1:
+            shp = img_shape[cam_id]
+        else:
+            shp = img_shape
+        return int(shp[0]), int(shp[1])
+
     def position_embeding(self, img_feats, img_metas, masks=None):
         eps = 1e-5
-        pad_h, pad_w = img_metas[0]['pad_shape']
+        pad_h, pad_w = self._get_pad_shape(img_metas[0])
         B, N, C, H, W = img_feats[self.position_level].shape
         coords_h = torch.arange(
             H, device=img_feats[0].device).float() * pad_h / H
@@ -374,7 +394,8 @@ class PETRHead(AnchorFreeHead):
         coords = coords.view(1, 1, W, H, D, 4, 1).repeat(B, N, 1, 1, 1, 1, 1)
         img2lidars = img2lidars.view(B, N, 1, 1, 1, 4,
                                      4).repeat(1, 1, W, H, D, 1, 1)
-        coords3d = torch.matmul(img2lidars, coords).squeeze(-1)[..., :3]
+        # coords3d = torch.matmul(img2lidars, coords).squeeze(-1)[..., :3]
+        coords3d = torch.matmul(img2lidars, coords)[..., :3, 0]
         coords3d[..., 0:1] = (coords3d[..., 0:1] - self.position_range[0]) / (
             self.position_range[3] - self.position_range[0])
         coords3d[..., 1:2] = (coords3d[..., 1:2] - self.position_range[1]) / (
@@ -442,11 +463,11 @@ class PETRHead(AnchorFreeHead):
 
         x = mlvl_feats[0]
         batch_size, num_cams = x.size(0), x.size(1)
-        input_img_h, input_img_w = img_metas[0]['pad_shape']
+        input_img_h, input_img_w = self._get_pad_shape(img_metas[0])
         masks = x.new_ones((batch_size, num_cams, input_img_h, input_img_w))
         for img_id in range(batch_size):
             for cam_id in range(num_cams):
-                img_h, img_w = img_metas[img_id]['img_shape'][cam_id]
+                img_h, img_w = self._get_img_shape(img_metas[img_id], cam_id)
                 masks[img_id, cam_id, :img_h, :img_w] = 0
         x = self.input_proj(x.flatten(0, 1))
         x = x.view(batch_size, num_cams, *x.shape[-3:])
@@ -818,7 +839,10 @@ class PETRHead(AnchorFreeHead):
             preds = preds_dicts[i]
             bboxes = preds['bboxes']
             bboxes[:, 2] = bboxes[:, 2] - bboxes[:, 5] * 0.5
-            bboxes = img_metas[i]['box_type_3d'](bboxes, bboxes.size(-1))
+            # 1.x 的 img_meta['box_type_3d'] 是字符串（如 'LiDAR'），需解析成类
+            box_type_3d, _ = get_box_type(
+                img_metas[i].get('box_type_3d', 'LiDAR'))
+            bboxes = box_type_3d(bboxes, bboxes.size(-1))
             scores = preds['scores']
             labels = preds['labels']
             ret_list.append([bboxes, scores, labels])

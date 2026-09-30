@@ -8,6 +8,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # ------------------------------------------------------------------------
 
+import copy
+
 import torch
 from mmengine.structures import InstanceData
 
@@ -65,6 +67,12 @@ class PETR(MVXTwoStageDetector):
                 else:
                     B, N, C, H, W = img.size()
                     img = img.view(B * N, C, H, W)
+            else:
+                # 4D (B*N, C, H, W)：按相机数恢复真实 batch（1.x preprocessor 输出布局）
+                N = len(img_metas[0]['lidar2img']) if (img_metas
+                                                       and 'lidar2img'
+                                                       in img_metas[0]) else 1
+                B = img.size(0) // N
             if self.use_grid_mask:
                 img = self.grid_mask(img)
             img_feats = self.img_backbone(img)
@@ -112,18 +120,43 @@ class PETR(MVXTwoStageDetector):
 
         return losses
 
-    def _forward(self, mode='loss', **kwargs):
-        """Calls either forward_train or forward_test depending on whether
-        return_loss=True.
+    def _forward(self,
+                 batch_inputs_dict: dict,
+                 data_samples=None,
+                 **kwargs):
+        """Tensor-mode forward（PETR 网络前向遍历过程），用于 ONNX 导出。
 
-        Note this setting will change the expected inputs. When
-        `return_loss=True`, img and img_metas are single-nested (i.e.
-        torch.Tensor and list[dict]), and when `resturn_loss=False`, img and
-        img_metas should be double nested (i.e.  list[torch.Tensor],
-        list[list[dict]]), with the outer list indicating test time
-        augmentations.
+        完整走一遍 PETR 的前向流程：
+            imgs -> extract_feat(backbone+neck)
+                  -> PETRHead(position_embedding -> transformer decoder
+                              -> cls/reg branches)
+        不做任何 loss 计算和 bbox 后处理，直接返回 head 的原始输出
+        (all_cls_scores, all_bbox_preds)，供 ONNX 导出使用。
+
+        Args:
+            batch_inputs_dict (dict): 模型输入字典，包含 'imgs' 键。
+                imgs (torch.Tensor): shape (B, N, C, H, W) 的多视角图像。
+            data_samples (list[:obj:`Det3DDataSample`], optional): 提供相机
+                内参/外参等 metainfo（用于生成 lidar2img 与位置编码）。
+                为 None 时可通过 kwargs 传入 img_metas。
+        Returns:
+            dict: head 的原始输出，包含 'all_cls_scores' 和 'all_bbox_preds'。
         """
-        raise NotImplementedError('tensor mode is yet to add')
+        img = batch_inputs_dict['imgs']
+        if data_samples is not None:
+            batch_img_metas = [ds.metainfo for ds in data_samples]
+        else:
+            batch_img_metas = kwargs.pop('img_metas', None)
+            assert batch_img_metas is not None, \
+                'tensor 模式下需提供 data_samples 或 img_metas'
+        # add_lidar2img / extract_feat 会原地修改 img_metas，先深拷贝，
+        # 保证可重复调用（ONNX 导出时导出与校验各调一次）且不污染调用方。
+        batch_img_metas = copy.deepcopy(batch_img_metas)
+        batch_img_metas = self.add_lidar2img(img, batch_img_metas)
+
+        img_feats = self.extract_feat(img=img, img_metas=batch_img_metas)
+        outs = self.pts_bbox_head(img_feats, batch_img_metas)
+        return outs
 
     def loss(self,
              inputs=None,
@@ -164,7 +197,10 @@ class PETR(MVXTwoStageDetector):
         Returns:
             dict: Losses of different branches.
         """
-        img = inputs['imgs']
+        # 兼容两种输入布局：
+        #   - 'img'：绕过 data_preprocessor 直接喂模型（冒烟/旧路径），可能 4D 或 5D
+        #   - 'imgs'：真实训练/验证经 Det3DDataPreprocessor 处理后固定输出 5D (B,N,C,H,W)
+        img = inputs['img'] if 'img' in inputs else inputs['imgs']
         batch_img_metas = [ds.metainfo for ds in data_samples]
         batch_gt_instances_3d = [ds.gt_instances_3d for ds in data_samples]
         gt_bboxes_3d = [gt.bboxes_3d for gt in batch_gt_instances_3d]
@@ -183,7 +219,8 @@ class PETR(MVXTwoStageDetector):
         return losses
 
     def predict(self, inputs=None, data_samples=None, mode=None, **kwargs):
-        img = inputs['imgs']
+        # 兼容 'img'(原始/冒烟) 与 'imgs'(preprocessor 后 5D) 两种 key
+        img = inputs['img'] if 'img' in inputs else inputs['imgs']
         batch_img_metas = [ds.metainfo for ds in data_samples]
         for var, name in [(batch_img_metas, 'img_metas')]:
             if not isinstance(var, list):
@@ -276,7 +313,13 @@ class PETR(MVXTwoStageDetector):
                 # and LoadMultiViewImageFromMultiSweepsFiles.
                 lidar2img_rts.append(lidar2img_rt)
             meta['lidar2img'] = lidar2img_rts
-            img_shape = meta['img_shape'][:3]
-            meta['img_shape'] = [img_shape] * len(img[0])
+            img_shape = meta['img_shape']
+            if (isinstance(img_shape, (list, tuple)) and len(img_shape) > 0
+                    and isinstance(img_shape[0], (list, tuple))):
+                # 已是逐相机 (H,W) 列表（如经 PadMultiViewImage）
+                meta['img_shape'] = [tuple(s[:2]) for s in img_shape]
+            else:
+                # 单个 (H,W) 元组，复制到每个相机（4D 布局下 len(img[0]) 是通道数，不对）
+                meta['img_shape'] = [tuple(img_shape[:2])] * len(meta['cam2img'])
 
         return batch_input_metas

@@ -1,5 +1,5 @@
 # user settings
-max_epochs=12
+max_epochs=6
 val_interval=1
 lr=5e-4
 indices = None
@@ -56,9 +56,11 @@ val_cfg = dict(type='ValLoop')
 test_cfg = dict(type='TestLoop')
 
 # optimizer 
+# gradient accumulation steps
 optim_wrapper = dict(
     type='OptimWrapper',
     optimizer=dict(type='AdamW', lr=lr, weight_decay=0.01),
+    accumulative_counts=3,
     clip_grad=dict(max_norm=35, norm_type=2),
 )
 # learning rate
@@ -206,14 +208,18 @@ model = dict(
         bgr_to_rgb=True,
         pad_size_divisor=32),
     backbone=dict(
-        type='MobileNetV2',
+        type='mmdet3d.MobileNetV2Ext',
+        frozen=frozen_backbone_fpn,
         out_indices=(2, 4, 7),
         act_cfg=dict(type='LeakyReLU', negative_slope=0.1),
         norm_cfg=backbone_norm_cfg,
         init_cfg=dict(
             type='Pretrained', checkpoint='open-mmlab://mmdet/mobilenet_v2')),
     neck=dict(
-        type='FPN',
+        # 需用 mmdet3d.FPNExt：mmdet 原生 FPN 无 frozen 形参，且裸写 'FPNExt'
+        # 在 default_scope='mmdet' 下会 KeyError: FPNExt is not in the mmdet::model registry
+        type='mmdet3d.FPNExt',
+        frozen=frozen_backbone_fpn,
         in_channels=[32, 96, 1280],
         out_channels=128,
         start_level=0,

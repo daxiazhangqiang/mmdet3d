@@ -1,0 +1,31 @@
+{
+  "poses": [
+    {
+      "img": "board_pose1_0.92_0.11.png",
+      "origin": [
+        0.92,
+        0.11
+      ],
+      "square_mm": 26.0,
+      "board_yaw": 90.0
+    },
+    {
+      "img": "board_pose2_1.07_0.12.png",
+      "origin": [
+        1.07,
+        0.12
+      ],
+      "square_mm": 26.0,
+      "board_yaw": 90.0
+    },
+    {
+      "img": "board_pose3_1.33_0.16.png",
+      "origin": [
+        1.33,
+        0.16
+      ],
+      "square_mm": 26.0,
+      "board_yaw": 90.0
+    }
+  ]
+}
